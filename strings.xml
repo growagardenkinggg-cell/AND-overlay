@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Screen Overlay</string>
+    <string name="service_description">Reads text on the screen and shows it in a floating box. Nothing leaves your phone.</string>
+</resources>
