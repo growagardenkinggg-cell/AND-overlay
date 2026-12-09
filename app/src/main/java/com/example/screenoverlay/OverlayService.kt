@@ -54,24 +54,74 @@ import kotlin.math.sqrt
 // =====================================================================
 //  Settings storage (stays on the phone)
 // =====================================================================
+class ProviderInfo(
+    val id: String,
+    val label: String,
+    val kind: String,          // "gemini", "claude" or "openai" (OpenAI-compatible)
+    val url: String,
+    val defaultModel: String,
+    val vision: Boolean,
+    val keyHint: String
+)
+
+object Providers {
+    val all: List<ProviderInfo> = listOf(
+        ProviderInfo("gemini", "Gemini (free)", "gemini", "", "gemini-flash-latest", true, "AIza... or AQ...."),
+        ProviderInfo(
+            "openrouter", "OpenRouter", "openai",
+            "https://openrouter.ai/api/v1/chat/completions",
+            "cognitivecomputations/dolphin-mistral-24b-venice-edition:free", false, "sk-or-..."
+        ),
+        ProviderInfo("groq", "Groq", "openai", "https://api.groq.com/openai/v1/chat/completions", "openai/gpt-oss-20b", false, "gsk_..."),
+        ProviderInfo("deepseek", "DeepSeek", "openai", "https://api.deepseek.com/chat/completions", "deepseek-chat", false, "sk-..."),
+        ProviderInfo("openai", "ChatGPT", "openai", "https://api.openai.com/v1/chat/completions", "gpt-4o-mini", true, "sk-..."),
+        ProviderInfo("grok", "Grok", "openai", "https://api.x.ai/v1/chat/completions", "grok-4", true, "xai-..."),
+        ProviderInfo("claude", "Claude", "claude", "", "claude-sonnet-5-5", true, "sk-ant-..."),
+        ProviderInfo("custom", "Custom", "openai", "", "", false, "your key")
+    )
+
+    fun get(id: String): ProviderInfo = all.firstOrNull { it.id == id } ?: all[0]
+}
+
 object Prefs {
     private fun sp(c: Context) = c.getSharedPreferences("cfg", Context.MODE_PRIVATE)
 
-    fun apiKey(c: Context): String = sp(c).getString("api_key", "") ?: ""
-    fun model(c: Context): String = sp(c).getString("model", "") ?: ""
+    /** Old versions only had one key. Work out which provider it belonged to. */
+    private fun legacyProvider(c: Context): String {
+        val k = sp(c).getString("api_key", "") ?: ""
+        return if (k.startsWith("sk-ant")) "claude" else "gemini"
+    }
+
+    fun provider(c: Context): String = sp(c).getString("provider", null) ?: legacyProvider(c)
+    fun setProvider(c: Context, id: String) { sp(c).edit().putString("provider", id).apply() }
+
+    fun apiKey(c: Context, p: String = provider(c)): String {
+        val k = sp(c).getString("key_" + p, null)
+        if (k != null) return k
+        val legacy = sp(c).getString("api_key", "") ?: ""
+        return if (legacy.isNotBlank() && legacyProvider(c) == p) legacy else ""
+    }
+
+    fun model(c: Context, p: String = provider(c)): String = sp(c).getString("model_" + p, "") ?: ""
+    fun baseUrl(c: Context): String = sp(c).getString("url_custom", "") ?: ""
+    fun vision(c: Context, p: String = provider(c)): Boolean =
+        sp(c).getBoolean("vision_" + p, Providers.get(p).vision)
+
     fun interval(c: Context): Int = sp(c).getInt("interval", 8)
     fun prompt(c: Context): String = sp(c).getString("prompt", "") ?: ""
     fun textMode(c: Context): Boolean = sp(c).getBoolean("text_mode", false)
     fun auto(c: Context): Boolean = sp(c).getBoolean("auto", false)
 
-    fun saveSettings(c: Context, key: String, model: String, interval: Int) {
+    fun saveProvider(c: Context, p: String, key: String, model: String, url: String, vision: Boolean) {
         sp(c).edit()
-            .putString("api_key", key.trim())
-            .putString("model", model.trim())
-            .putInt("interval", interval)
+            .putString("key_" + p, key.trim())
+            .putString("model_" + p, model.trim())
+            .putString("url_custom", url.trim())
+            .putBoolean("vision_" + p, vision)
             .apply()
     }
 
+    fun setInterval(c: Context, v: Int) { sp(c).edit().putInt("interval", v).apply() }
     fun setPrompt(c: Context, v: String) { sp(c).edit().putString("prompt", v).apply() }
     fun setTextMode(c: Context, v: Boolean) { sp(c).edit().putBoolean("text_mode", v).apply() }
     fun setAuto(c: Context, v: Boolean) { sp(c).edit().putBoolean("auto", v).apply() }
@@ -470,9 +520,15 @@ Rules:
 - Be precise: use the grid lines to measure positions.
 - If no screenshot is available, rely on the element list and use node ids."""
 
+    class ApiException(val code: Int, message: String) : Exception(message)
+
+    private val RETRY_CODES = setOf(429, 500, 502, 503, 504, 529)
+
     fun ask(
+        provider: ProviderInfo,
         apiKey: String,
         model: String,
+        baseUrl: String,
         instruction: String,
         elements: String,
         cropNote: String,
@@ -480,10 +536,84 @@ Rules:
     ): Result {
         val userText = "Instruction: " + instruction + "\n\n" + cropNote +
             "\n\nUI elements (id | label | action | center x,y on the 0-1000 grid):\n" + elements
-        return if (apiKey.startsWith("sk-ant")) {
-            askClaude(apiKey, if (model.isBlank()) "claude-sonnet-5-5" else model, userText, imageB64)
+
+        var current = if (model.isBlank()) provider.defaultModel else model
+        // When the user left the model on automatic, switch to a lighter model if the main one is busy.
+        val fallback = if (provider.id == "gemini" && model.isBlank()) "gemini-flash-lite-latest" else null
+
+        var attempt = 0
+        while (true) {
+            try {
+                return when (provider.kind) {
+                    "claude" -> askClaude(apiKey, current, userText, imageB64)
+                    "gemini" -> askGemini(apiKey, current, userText, imageB64)
+                    else -> {
+                        val url = if (provider.url.isNotBlank()) provider.url else baseUrl
+                        if (url.isBlank()) throw Exception("Enter the API address for Custom in the app settings.")
+                        if (current.isBlank()) throw Exception("Enter a model name in the app settings.")
+                        askOpenAi(url, apiKey, current, userText, imageB64)
+                    }
+                }
+            } catch (e: ApiException) {
+                attempt++
+                if (e.code !in RETRY_CODES || attempt >= 4) {
+                    if (e.code == 503 || e.code == 529) {
+                        throw Exception("The AI is busy right now (high demand). Tried " + attempt +
+                            " times. Wait a minute, or choose another model or provider in the app settings.")
+                    }
+                    if (e.code == 429) {
+                        throw Exception("Rate limit or free quota reached. Wait a minute, raise the auto-scan delay, or use another model.")
+                    }
+                    throw e
+                }
+                if (fallback != null && attempt == 2) current = fallback
+                Thread.sleep(if (attempt == 1) 2000L else if (attempt == 2) 4000L else 8000L)
+            }
+        }
+    }
+
+    private fun askOpenAi(url: String, apiKey: String, model: String, userText: String, imageB64: String?): Result {
+        val userContent: Any = if (imageB64 != null) {
+            JSONArray()
+                .put(
+                    JSONObject()
+                        .put("type", "image_url")
+                        .put("image_url", JSONObject().put("url", "data:image/jpeg;base64," + imageB64))
+                )
+                .put(JSONObject().put("type", "text").put("text", userText))
         } else {
-            askGemini(apiKey, if (model.isBlank()) "gemini-flash-latest" else model, userText, imageB64)
+            userText
+        }
+        val body = JSONObject()
+            .put("model", model)
+            .put(
+                "messages", JSONArray()
+                    .put(JSONObject().put("role", "system").put("content", SYSTEM))
+                    .put(JSONObject().put("role", "user").put("content", userContent))
+            )
+
+        val conn = URL(url).openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 20000
+            conn.readTimeout = 90000
+            conn.doOutput = true
+            conn.setRequestProperty("content-type", "application/json")
+            conn.setRequestProperty("Authorization", "Bearer " + apiKey)
+            conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            if (code !in 200..299) throw ApiException(code, errorMessage(text, code))
+
+            val resp = JSONObject(text)
+            val choices = resp.optJSONArray("choices")
+            if (choices == null || choices.length() == 0) throw Exception("The AI returned no answer.")
+            val msg = choices.getJSONObject(0).optJSONObject("message")
+            return parse(msg?.optString("content", "") ?: "")
+        } finally {
+            conn.disconnect()
         }
     }
 
@@ -528,7 +658,7 @@ Rules:
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
-            if (code !in 200..299) throw Exception(errorMessage(text, code))
+            if (code !in 200..299) throw ApiException(code, errorMessage(text, code))
 
             val resp = JSONObject(text)
             val cands = resp.optJSONArray("candidates")
@@ -584,7 +714,7 @@ Rules:
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
-            if (code !in 200..299) throw Exception(errorMessage(text, code))
+            if (code !in 200..299) throw ApiException(code, errorMessage(text, code))
 
             val resp = JSONObject(text)
             val blocks = resp.getJSONArray("content")
@@ -613,7 +743,8 @@ Rules:
         return if (v.isNaN()) null else v.toFloat()
     }
 
-    private fun parse(raw: String): Result {
+    private fun parse(rawIn: String): Result {
+        val raw = rawIn.replace(Regex("(?s)<think>.*?</think>"), "")
         val s = raw.indexOf('{')
         val e = raw.lastIndexOf('}')
         if (s < 0 || e <= s) return Result(raw.trim(), emptyList())
@@ -650,7 +781,7 @@ class OverlayService : AccessibilityService() {
     private lateinit var wm: WindowManager
     private val handler = Handler(Looper.getMainLooper())
 
-    private var bubble: TextView? = null
+    private var bubble: IconView? = null
     private var marks: MarksView? = null
     private var selector: AreaSelectView? = null
 
@@ -660,6 +791,8 @@ class OverlayService : AccessibilityService() {
     private lateinit var output: TextView
     private lateinit var outputScroll: ScrollView
     private lateinit var status: TextView
+    private lateinit var headIcon: IconView
+    private lateinit var providerChip: TextView
     private lateinit var chipArea: TextView
     private lateinit var chipAuto: TextView
     private lateinit var chipMode: TextView
@@ -724,14 +857,7 @@ class OverlayService : AccessibilityService() {
     }
 
     private fun buildBubble() {
-        val v = TextView(this)
-        v.text = "✦"
-        v.textSize = 24f
-        v.setTextColor(Color.WHITE)
-        v.gravity = Gravity.CENTER
-        val bg = GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(Ui.ACCENT, Ui.ACCENT2))
-        bg.shape = GradientDrawable.OVAL
-        v.background = bg
+        val v = IconView(this, "orb")
 
         val p = WindowManager.LayoutParams(
             dp(56), dp(56),
@@ -787,18 +913,24 @@ class OverlayService : AccessibilityService() {
         val root = LinearLayout(this)
         root.orientation = LinearLayout.VERTICAL
         root.setPadding(dp(16), dp(14), dp(16), dp(16))
-        root.background = Ui.rounded(Ui.BG, dp(28).toFloat(), Color.parseColor("#33FFFFFF"), dp(1))
+        root.background = PrismDrawable(dp(28).toFloat(), dp(2).toFloat(), 170)
 
         // header
         val header = LinearLayout(this)
         header.orientation = LinearLayout.HORIZONTAL
         header.gravity = Gravity.CENTER_VERTICAL
         val title = TextView(this)
-        title.text = "✦  Screen AI"
+        title.text = "Screen AI"
         title.setTextColor(Ui.TEXT)
         title.textSize = 18f
         title.typeface = Typeface.DEFAULT_BOLD
+        title.setPadding(dp(10), 0, 0, 0)
+        headIcon = IconView(this, "orb")
+        header.addView(headIcon, LinearLayout.LayoutParams(dp(30), dp(30)))
         header.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        providerChip = Ui.chip(this, "")
+        providerChip.setOnClickListener { cycleProvider() }
+        header.addView(providerChip)
         val minimize = TextView(this)
         minimize.text = "—"
         minimize.setTextColor(Ui.MUTED)
@@ -907,6 +1039,12 @@ class OverlayService : AccessibilityService() {
         panelParams.gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
         panelParams.y = dp(12)
         panelParams.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                panelParams.flags = panelParams.flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+                panelParams.blurBehindRadius = 40
+            } catch (e: Exception) {}
+        }
     }
 
     // ---------------------------------------------------------------- panel helpers
@@ -920,6 +1058,7 @@ class OverlayService : AccessibilityService() {
             return
         }
         if (input.text.isNullOrEmpty()) input.setText(Prefs.prompt(this))
+        refreshProvider()
         updateChips()
         panel.alpha = 0f
         panel.translationY = dp(30).toFloat()
@@ -930,6 +1069,28 @@ class OverlayService : AccessibilityService() {
         if (!panelShown) return
         try { wm.removeView(panel) } catch (e: Exception) {}
         panelShown = false
+    }
+
+    private fun refreshProvider() {
+        val p = Providers.get(Prefs.provider(this))
+        headIcon.setProvider(p.id)
+        providerChip.text = p.label + "  \u21C5"
+    }
+
+    /** Tap the provider chip in the panel to jump to the next provider that has a key saved. */
+    private fun cycleProvider() {
+        val ready = Providers.all.filter { Prefs.apiKey(this, it.id).isNotBlank() }
+        if (ready.size < 2) {
+            setStatus("Save keys for more providers in the Screen Overlay app to switch between them here.")
+            return
+        }
+        val cur = Prefs.provider(this)
+        val i = ready.indexOfFirst { it.id == cur }
+        val next = ready[(i + 1) % ready.size]
+        Prefs.setProvider(this, next.id)
+        refreshProvider()
+        val m = Prefs.model(this, next.id)
+        setStatus("Now using " + next.label + " (" + (if (m.isBlank()) next.defaultModel else m) + ")")
     }
 
     private fun togglePanel() {
@@ -949,7 +1110,7 @@ class OverlayService : AccessibilityService() {
 
     private fun setBusy(b: Boolean) {
         busy = b
-        bubble?.text = if (b) "…" else "✦"
+        bubble?.busy = b
     }
 
     private fun clearMarks() {
@@ -1032,7 +1193,7 @@ class OverlayService : AccessibilityService() {
         val imgRect = sel ?: Rect(0, 0, size.x, size.y)
 
         var b64: String? = null
-        if (bmp != null) {
+        if (bmp != null && Prefs.vision(this)) {
             try {
                 val cropped = if (sel != null) cropTo(bmp, sel, size) else bmp
                 b64 = encode(prepare(cropped))
@@ -1046,12 +1207,14 @@ class OverlayService : AccessibilityService() {
             else -> "The screenshot shows the full screen."
         }
         val elements = describe(nodes, imgRect)
+        val provider = Providers.get(Prefs.provider(this))
         val key = Prefs.apiKey(this)
         val model = Prefs.model(this)
+        val baseUrl = Prefs.baseUrl(this)
 
         Thread {
             try {
-                val result = AiClient.ask(key, model, instruction, elements, note, b64)
+                val result = AiClient.ask(provider, key, model, baseUrl, instruction, elements, note, b64)
                 handler.post { onResult(result, nodes, imgRect, sel) }
             } catch (e: Exception) {
                 handler.post { onError(e) }
