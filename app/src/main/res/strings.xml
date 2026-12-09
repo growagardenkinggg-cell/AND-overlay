@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Screen Overlay</string>
+    <string name="service_description">Reads the screen and takes screenshots when you ask, shows arrows, boxes and answers on top of other apps. Data is sent to your AI provider only when you scan.</string>
+</resources>
