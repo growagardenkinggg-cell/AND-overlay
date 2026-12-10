@@ -198,11 +198,24 @@ object ChessVision {
         val feats = Array(8) { r -> Array(8) { c -> feature(p, board.left + c * cw, board.top + r * ch, cw, ch, col) } }
 
         // the four middle rows must be empty and the outer rows full
-        for (r in 2..5) for (c in 0..7) {
-            if (feats[r][c].ink > EMPTY_FRAC) throw Exception("The board does not show the starting position. Start a new game and calibrate before the first move.")
+        var midBusy = 0
+        var outerFull = 0
+        var maxMid = 0f
+        for (r in 0..7) for (c in 0..7) {
+            val ink = feats[r][c].ink
+            if (r in 2..5) {
+                if (ink > EMPTY_FRAC) midBusy++
+                if (ink > maxMid) maxMid = ink
+            } else if (ink > EMPTY_FRAC) {
+                outerFull++
+            }
         }
-        for (r in listOf(0, 1, 6, 7)) for (c in 0..7) {
-            if (feats[r][c].ink <= EMPTY_FRAC) throw Exception("The board does not show the starting position. Start a new game and calibrate before the first move.")
+        if (midBusy > 0 || outerFull < 32) {
+            throw Exception(
+                "The board does not look like the starting position (found a board of " + board.width() + "x" + board.height() +
+                    " px; pieces on the 32 start squares: " + outerFull + "/32; pieces in the empty middle: " + midBusy + "). " +
+                    "Start a new game before any move and drag the area tightly around only the 8x8 squares."
+            )
         }
 
         // black pieces have much more dark ink than white pieces
